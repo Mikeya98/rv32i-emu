@@ -17,7 +17,7 @@ DEPS     = $(OBJS:.o=.d)
 # 会按旧偏移读写 (改 regfile_t 时踩过, 表现为 f 寄存器全是 0)
 -include $(DEPS)
 
-.PHONY: all clean run test demo debug-demo trap-demo sv32-demo s-demo atomic-demo rvc-demo f-demo d-demo fs-demo multihart-demo ipi-demo plic-demo plic-s-demo stip-demo level-demo sb-demo mp-demo lb-demo
+.PHONY: all clean run test demo debug-demo trap-demo sv32-demo s-demo atomic-demo rvc-demo f-demo d-demo fs-demo multihart-demo ipi-demo plic-demo plic-s-demo stip-demo level-demo sb-demo mp-demo lb-demo pmp-demo
 
 all: $(TARGET)
 
@@ -148,6 +148,12 @@ lb-demo: $(TARGET)
 	$(TARGET) --harts 2 --mem-model sc $(BUILDDIR)/litmus_lb.elf
 	$(TARGET) --harts 2 --mem-model weak $(BUILDDIR)/litmus_lb.elf
 	$(TARGET) --harts 2 --mem-model weak --lb-lag 16 $(BUILDDIR)/litmus_lb.elf
+
+# v0.22 PMP: 默认放行 / 未锁定不约束 M 态 / 锁定后 M 态写故障 / CSR 写保护
+pmp-demo: $(TARGET)
+	@mkdir -p $(BUILDDIR)
+	python tests/gen_pmp_demo.py $(BUILDDIR)/pmp_demo.elf
+	$(TARGET) $(BUILDDIR)/pmp_demo.elf
 
 # 在调试器里打开同一个 demo
 debug-demo: $(TARGET)

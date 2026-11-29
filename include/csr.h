@@ -47,6 +47,10 @@
 #define CSR_MIP         0x344
 #define CSR_MHARTID     0xF14   /* 本 hart 的编号 (只读, v0.12) */
 #define CSR_MCYCLE      0xB00
+#define CSR_PMPCFG0     0x3A0   /* v0.22: PMP 配置, 每个 CSR 装 4 个条目 */
+#define CSR_PMPCFG3     0x3A3
+#define CSR_PMPADDR0    0x3B0   /* v0.22: PMP 地址, 共 16 个 */
+#define CSR_PMPADDR15   0x3BF
 
 /* satp 字段 (Sv32) */
 #define SATP_MODE_BIT    (1u << 31)     /* 1 = Sv32, 0 = bare */
@@ -209,6 +213,13 @@ typedef struct {
 
     /* v0.12: 本 hart 编号, 复位时写入, 之后只读 */
     u32  mhartid;
+
+    /*
+     * v0.22: PMP。RV32 上 pmpcfg0..3 每个装 4 个 8 位条目,
+     * 一共 16 个 pmpaddr。配置是 per-hart 的。
+     */
+    u32  pmpcfg[4];
+    u32  pmpaddr[16];
 } csr_t;
 
 /* --- API --- */

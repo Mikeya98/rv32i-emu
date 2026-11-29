@@ -4,8 +4,37 @@
  */
 
 #include "csr.h"
+#include "pmp.h"
 #include <stdio.h>
 #include <string.h>
+
+/* ===================== v0.22: PMP CSR 辅助 ===================== */
+
+static u8 pmp_cfg_byte(const csr_t *csr, int i)
+{
+    return (u8)((csr->pmpcfg[i / 4] >> (8 * (i % 4))) & 0xFFu);
+}
+
+static bool pmp_entry_locked(const csr_t *csr, int i)
+{
+    return (pmp_cfg_byte(csr, i) & PMP_CFG_L) != 0;
+}
+
+/*
+ * TOR 条目 i 锁定时, pmpaddr[i-1] 也一起锁住 —— 否则软件可以改下界，
+ * 把锁定条目的保护范围挪走。
+ */
+static bool pmp_prev_locked(const csr_t *csr, int i)
+{
+    u8 cfg;
+
+    if (i + 1 >= PMP_ENTRIES) {
+        return false;
+    }
+    cfg = pmp_cfg_byte(csr, i + 1);
+    return (cfg & PMP_CFG_L) != 0 &&
+           ((cfg & PMP_CFG_A_MASK) >> PMP_CFG_A_SHIFT) == PMP_CFG_A_TOR;
+}
 
 void csr_init(csr_t *csr)
 {
@@ -15,6 +44,14 @@ void csr_init(csr_t *csr)
 u32 csr_read(csr_t *csr, u32 addr, bool *ok)
 {
     if (ok) *ok = true;
+
+    /* v0.22: PMP 的 4 个 cfg + 16 个 addr */
+    if (addr >= CSR_PMPCFG0 && addr <= CSR_PMPCFG3) {
+        return csr->pmpcfg[addr - CSR_PMPCFG0];
+    }
+    if (addr >= CSR_PMPADDR0 && addr <= CSR_PMPADDR15) {
+        return csr->pmpaddr[addr - CSR_PMPADDR0];
+    }
 
     switch (addr) {
     case CSR_FFLAGS:   return csr->fflags & 0x1Fu;
@@ -52,6 +89,34 @@ u32 csr_read(csr_t *csr, u32 addr, bool *ok)
 void csr_write(csr_t *csr, u32 addr, u32 val, bool *ok)
 {
     if (ok) *ok = true;
+
+    /*
+     * v0.22: PMP。已锁定的条目不能再改 —— 包括 cfg 本身。
+     * 这里按字节判断: 同一个 pmpcfg CSR 里可能有的条目锁了、有的没锁。
+     */
+    if (addr >= CSR_PMPCFG0 && addr <= CSR_PMPCFG3) {
+        u32 idx = addr - CSR_PMPCFG0;
+        u32 nv  = csr->pmpcfg[idx];
+        int b;
+
+        for (b = 0; b < 4; b++) {
+            int i = (int)(idx * 4u) + b;
+            u32 sh = (u32)(8 * b);
+
+            if (!pmp_entry_locked(csr, i)) {
+                nv = (nv & ~(0xFFu << sh)) | (val & (0xFFu << sh));
+            }
+        }
+        csr->pmpcfg[idx] = nv;
+        return;
+    }
+    if (addr >= CSR_PMPADDR0 && addr <= CSR_PMPADDR15) {
+        int i = (int)(addr - CSR_PMPADDR0);
+        if (!pmp_entry_locked(csr, i) && !pmp_prev_locked(csr, i)) {
+            csr->pmpaddr[i] = val;
+        }
+        return;
+    }
 
     switch (addr) {
     case CSR_FFLAGS:   csr->fflags = val & 0x1Fu; break;

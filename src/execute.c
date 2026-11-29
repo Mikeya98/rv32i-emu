@@ -15,6 +15,7 @@
 #include "fpu.h"
 #include "trap.h"
 #include "mmu.h"
+#include "pmp.h"
 #include <stdio.h>
 
 /* =========================== 辅助 =========================== */
@@ -701,6 +702,16 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
             goto except;
         }
 
+        /* v0.22: PMP 检查物理地址 (翻译之后、真正访存之前) */
+        {
+            u32 acc_sz = (inst->funct3 == F3_LB || inst->funct3 == F3_LBU) ? 1u :
+                         (inst->funct3 == F3_LH || inst->funct3 == F3_LHU) ? 2u : 4u;
+            if (!pmp_check(&h->csr, h->priv, pa, acc_sz, ACC_LOAD)) {
+                fault_cause = EXC_LOAD_ACCESS;
+                goto except;
+            }
+        }
+
         /*
          * v0.14 PLIC: 优先级 / pending / enable / threshold / claim。
          * 注意 claim 读有副作用 —— 读一次就领走一条中断, 所以
@@ -814,6 +825,10 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
                 fault_cause = xrc;
                 goto except;
             }
+            if (!pmp_check(&h->csr, h->priv, pa, 4, ACC_LOAD)) {
+                fault_cause = EXC_LOAD_ACCESS;
+                goto except;
+            }
             if (!hart_mem_load(emu, pa, &lv, 4)) {
                 fault_cause = EXC_LOAD_ACCESS;
                 goto except;
@@ -831,6 +846,10 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
             xrc = mmu_translate(emu, addr, ACC_LOAD, &pa);
             if (xrc != 0) {
                 fault_cause = xrc;
+                goto except;
+            }
+            if (!pmp_check(&h->csr, h->priv, pa, 8, ACC_LOAD)) {
+                fault_cause = EXC_LOAD_ACCESS;
                 goto except;
             }
             if (!hart_mem_load(emu, pa, &h->rf.fregs[inst->rd], 8)) {
@@ -861,6 +880,16 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
         if (xrc != 0) {
             fault_cause = xrc;
             goto except;
+        }
+
+        /* v0.22: PMP 检查物理地址 (写) */
+        {
+            u32 acc_sz = (inst->funct3 == F3_SB) ? 1u :
+                         (inst->funct3 == F3_SH) ? 2u : 4u;
+            if (!pmp_check(&h->csr, h->priv, pa, acc_sz, ACC_STORE)) {
+                fault_cause = EXC_STORE_ACCESS;
+                goto except;
+            }
         }
 
         /*
@@ -959,6 +988,10 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
                 fault_cause = xrc;
                 goto except;
             }
+            if (!pmp_check(&h->csr, h->priv, pa, 4, ACC_STORE)) {
+                fault_cause = EXC_STORE_ACCESS;
+                goto except;
+            }
             if (!hart_mem_store(emu, pa, (u32)h->rf.fregs[inst->rs2], 4)) {
                 fault_cause = EXC_STORE_ACCESS;
                 goto except;
@@ -975,6 +1008,10 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
             xrc = mmu_translate(emu, addr, ACC_STORE, &pa);
             if (xrc != 0) {
                 fault_cause = xrc;
+                goto except;
+            }
+            if (!pmp_check(&h->csr, h->priv, pa, 8, ACC_STORE)) {
+                fault_cause = EXC_STORE_ACCESS;
                 goto except;
             }
             if (!hart_mem_store(emu, pa, h->rf.fregs[inst->rs2], 8)) {
@@ -1045,6 +1082,10 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
                 fault_cause = xrc;
                 goto except;
             }
+            if (!pmp_check(&h->csr, h->priv, pa, 4, ACC_LOAD)) {
+                fault_cause = EXC_LOAD_ACCESS;
+                goto except;
+            }
             if (!memory_read32(&emu->mem, pa, &b32)) {
                 fault_cause = EXC_LOAD_ACCESS;
                 goto except;
@@ -1060,6 +1101,10 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
             xrc = mmu_translate(emu, addr, ACC_STORE, &pa);
             if (xrc != 0) {
                 fault_cause = xrc;
+                goto except;
+            }
+            if (!pmp_check(&h->csr, h->priv, pa, 4, ACC_STORE)) {
+                fault_cause = EXC_STORE_ACCESS;
                 goto except;
             }
             if (h->reservation_valid && h->reservation_addr == pa) {
@@ -1080,6 +1125,11 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
         xrc = mmu_translate(emu, addr, ACC_STORE, &pa);
         if (xrc != 0) {
             fault_cause = xrc;
+            goto except;
+        }
+        /* AMO 按规范用 store 权限检查 PMP */
+        if (!pmp_check(&h->csr, h->priv, pa, 4, ACC_STORE)) {
+            fault_cause = EXC_STORE_ACCESS;
             goto except;
         }
         if (!memory_read32(&emu->mem, pa, &b32)) {
@@ -1379,6 +1429,15 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
                        inst->rs1 != 0));
 
             if (csr_wr) {
+                /*
+                 * v0.22: 改 PMP 之前把在途访存落定 —— 旧策略下发出的
+                 * store/load 不能拖到新策略生效之后再提交。
+                 */
+                if ((csr_addr >= CSR_PMPCFG0 && csr_addr <= CSR_PMPCFG3) ||
+                    (csr_addr >= CSR_PMPADDR0 && csr_addr <= CSR_PMPADDR15)) {
+                    hart_sb_flush(emu);
+                    hart_lb_drain(emu);
+                }
                 csr_write(&h->csr, csr_addr, wdata, &ok);
                 if (!ok) {
                     fault_cause = EXC_ILLEGAL_INST;   /* 不存在的 CSR 属于非法指令 */

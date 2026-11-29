@@ -17,6 +17,7 @@
 #include "debug.h"
 #include "trap.h"
 #include "mmu.h"
+#include "pmp.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -125,6 +126,7 @@ int main(int argc, char *argv[])
         trap_smode_selftest();
         trap_stimer_selftest();
         mmu_selftest();
+        pmp_selftest();
         fpu_selftest();
         membuf_selftest();
         emu_free(&emu);

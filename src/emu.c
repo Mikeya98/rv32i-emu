@@ -10,6 +10,7 @@
 #include "execute.h"
 #include "trap.h"
 #include "mmu.h"
+#include "pmp.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -26,6 +27,7 @@ static void hart_reset(hart_t *h, u32 hartid)
 {
     regfile_init(&h->rf);
     csr_init(&h->csr);
+    pmp_reset(&h->csr);                     /* v0.22: 默认全放行条目 */
 
     h->csr.mhartid = hartid;
     h->csr.mstatus = MSTATUS_FS_INITIAL;    /* v0.11: 复位后浮点可用 */
@@ -319,6 +321,21 @@ bool emu_step(emulator_t *emu, decoded_inst_t *inst_out)
         }
 
         /*
+         * v0.22: PMP 检查取指物理地址。先查前两个字节；32 位指令的
+         * 后半段在下面单独查（可能跨页，物理地址不连续）。
+         */
+        if (!pmp_check(&h->csr, h->priv, fetch_pa, 2, ACC_FETCH)) {
+            hart_lb_drain(emu);
+            if (trap_raise(emu, EXC_INST_ACCESS, pc, pc)) {
+                h->csr.mcycle++;
+                return true;
+            }
+            printf("[EMU] fetch blocked by PMP at pc=0x%08X\n", pc);
+            h->state = EMU_EXCEPTION;
+            return false;
+        }
+
+        /*
          * 先读 16 位。低两位不是 11 就是压缩指令 (RV32C),
          * 否则后面还跟着半个字。
          */
@@ -352,10 +369,13 @@ bool emu_step(emulator_t *emu, decoded_inst_t *inst_out)
              * 单独翻译一次, 避免跨页时读到相邻物理页的内容。
              */
             if ((fetch_pa & 0xFFFu) <= 0xFFCu) {
-                fetch_ok = memory_read32(&emu->mem, fetch_pa, &raw);
+                fetch_ok = pmp_check(&h->csr, h->priv, fetch_pa + 2u, 2,
+                                     ACC_FETCH) &&
+                           memory_read32(&emu->mem, fetch_pa, &raw);
             } else {
                 u32 pa2 = 0;
                 if (mmu_translate(emu, pc + 2u, ACC_FETCH, &pa2) != 0 ||
+                    !pmp_check(&h->csr, h->priv, pa2, 2, ACC_FETCH) ||
                     !memory_read16(&emu->mem, pa2, &hi)) {
                     fetch_ok = false;
                 } else {
