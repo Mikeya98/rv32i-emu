@@ -40,7 +40,8 @@
 - **fence 谓词（v0.20）** — `fence` 不再无条件全刷：按编码里的 `fm/pred/succ`（每段 `I=8 O=4 R=2 W=1`）决定动作，`pred` 含 `R/I` 排空读缓冲，含 `W/O` 刷新写缓冲，`succ` 不改变动作（fence 点一次等到位，之后的操作天然在后）；`fence.i` 仍全刷。新增两组 litmus 对照：message passing 里 `fence r,r` 只约束 load-load，store 顺序仍然乱，输出 `10`；换成 `fence w,w` 保 store-store，输出 `11`。store buffering 两边各插一条 `fence rw,rw` 后也从 `00` 变成 `11`
 - **简化 CLINT** — `mtime` 全机器共享，`mtimecmp` 每个 hart 一个（8 字节步长，地址与真实 CLINT 一致），可做定时器中断
 - **PMP 物理内存保护（v0.22）** — 16 个条目，支持 TOR / NA4 / NAPOT 三种地址匹配方式；检查发生在 MMU 翻译之后，作用于物理地址。访问命中最低编号条目后按该条的 R/W/X 决定，没有命中时 M 态放行、S/U 态拒绝。M 态只受 locked 条目约束；锁定的条目和它的 `pmpaddr` 不能再被写改（TOR 条目的锁定还会顺带锁住前一个 `pmpaddr`）。一次访存逐字节检查，跨条目边界不会被漏掉。复位时条目 0 预置一条覆盖全地址空间的 RWX NAPOT，等价于真实板子上固件进 S 态前做的事；把它清掉就能看到 S/U 态在无匹配条目时的默认拒绝。取指、load/store、浮点访存和原子指令都接入了检查
-- **自测** — 解码 64 项 + RV32C 展开/执行 33 项 + 执行 80 项 + 多 hart/IPI 34 项 + PLIC 119 项 + trap 20 项 + S 态/委托 30 项 + S 定时器 31 项 + Sv32 33 项 + PMP 23 项 + RV32F/D/FMA 67 项 + 写缓冲/读缓冲 41 项，共 566 项，`make test` 全过
+- **TLB + ASID + sfence.vma（v0.23）** — 每个 hart 32 项翻译缓存，键是 `(VA 页号, ASID)`；命中时跳过两级页表，但仍按当前特权级、`mstatus.SUM` 和访问类型重新检查权限，`A/D` 位照常更新。`PTE.G` 的项不比对 ASID，换地址空间后仍然命中。`sfence.vma` 支持 `rs1`（按 VA）/`rs2`（按 ASID）精确失效：两个都给 `x0` 才全刷（包括 global 项），指定操作数时只动非 global 项。写 `satp` 不自动刷 TLB，和规范一致——软件改完页表要自己 `sfence`，`tlb-demo` 里专门演示了不刷会读到旧映射。`--tlb-stats` 在程序结束后打印每个 hart 的命中/未命中/失效计数
+- **自测** — 解码 64 项 + RV32C 展开/执行 33 项 + 执行 80 项 + 多 hart/IPI 34 项 + PLIC 119 项 + trap 20 项 + S 态/委托 30 项 + S 定时器 31 项 + Sv32/TLB 45 项 + PMP 23 项 + RV32F/D/FMA 67 项 + 写缓冲/读缓冲 41 项，共 578 项，`make test` 全过
 
 ## 快速开始
 
@@ -109,6 +110,9 @@ make lb-demo
 
 # PMP：默认放行 / 锁定后 M 态写故障 / 锁定 CSR 不可改，打印 PAOLRK
 make pmp-demo
+
+# TLB + ASID + sfence：两个地址空间共用 VA，打印 ABABTA
+make tlb-demo
 
 # 也可以手动选内存模型和缓冲延迟跑同一个程序
 ./build/rvemu --harts 2 --mem-model sc   build/litmus_sb.elf
@@ -312,6 +316,7 @@ L123
 | S 态定时器中断 (Sstc stimecmp / STIP 委托 / WFI) | ✅ |
 | 电平设备 + complete 重报 (中断风暴) | ✅ |
 | PMP 物理内存保护 (TOR/NA4/NAPOT + lock) | ✅ |
+| TLB + ASID + sfence.vma (按 VA/ASID 精确失效) | ✅ |
 
 ## License
 

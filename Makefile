@@ -17,7 +17,7 @@ DEPS     = $(OBJS:.o=.d)
 # 会按旧偏移读写 (改 regfile_t 时踩过, 表现为 f 寄存器全是 0)
 -include $(DEPS)
 
-.PHONY: all clean run test demo debug-demo trap-demo sv32-demo s-demo atomic-demo rvc-demo f-demo d-demo fs-demo multihart-demo ipi-demo plic-demo plic-s-demo stip-demo level-demo sb-demo mp-demo lb-demo pmp-demo
+.PHONY: all clean run test demo debug-demo trap-demo sv32-demo s-demo atomic-demo rvc-demo f-demo d-demo fs-demo multihart-demo ipi-demo plic-demo plic-s-demo stip-demo level-demo sb-demo mp-demo lb-demo pmp-demo tlb-demo
 
 all: $(TARGET)
 
@@ -53,6 +53,12 @@ sv32-demo: $(TARGET)
 	@mkdir -p $(BUILDDIR)
 	python tests/gen_sv32_demo.py $(BUILDDIR)/sv32_demo.elf
 	$(TARGET) $(BUILDDIR)/sv32_demo.elf
+
+# TLB + ASID + sfence.vma demo: 两个地址空间共用 VA, 按 ASID 命中/失效
+tlb-demo: $(TARGET)
+	@mkdir -p $(BUILDDIR)
+	python tests/gen_tlb_demo.py $(BUILDDIR)/tlb_demo.elf
+	$(TARGET) --tlb-stats $(BUILDDIR)/tlb_demo.elf
 
 # S 态 + 异常委托 demo: U ecall → stvec → sret → U
 s-demo: $(TARGET)

@@ -1239,16 +1239,24 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
             next_pc = trap_sret(emu);
         } else if ((inst->raw & 0xFE007FFFu) == 0x12000073u) {
             /*
-             * SFENCE.VMA (v0.4): 刷 TLB。
+             * SFENCE.VMA (v0.4, v0.23 接入 TLB)。
              *
-             * 这个模拟器每次访存都重新走页表, 没有 TLB 要刷, 所以
-             * 真正要做的事只有一件: 检查特权级。真实 CPU 上它是
-             * M/S 态指令, U 态执行会陷非法指令。
+             * rs1 = 地址, rs2 = ASID; 两个都是 x0 时全刷。
+             * 真实 CPU 上它是 M/S 态指令, U 态执行会陷非法指令。
+             *
+             * 触发 sfence 之前先把本 hart 的写/读缓冲处理掉:
+             * 软件刚改完页表就发 sfence 是标准用法, 如果那条 store
+             * 还躺在写缓冲里, TLB 失效之后重走页表会读到旧 PTE。
              */
             if (h->priv < PRIV_S) {
                 fault_cause = EXC_ILLEGAL_INST;
                 goto except;
             }
+            hart_sb_flush(emu);
+            hart_lb_drain(emu);
+            mmu_sfence(emu,
+                       inst->rs1 != 0, rs1_val,
+                       inst->rs2 != 0, rs2_val);
         } else if (inst->raw == 0x00000073) {       /* ECALL */
             /*
              * v0.3: 如果程序装了 trap handler (mtvec != 0), ecall 就是

@@ -41,6 +41,11 @@ static void hart_reset(hart_t *h, u32 hartid)
     memset(h->sb, 0, sizeof(h->sb));        /* v0.18: 写缓冲为空 */
     memset(h->lb, 0, sizeof(h->lb));        /* v0.19: 读缓冲为空 */
     h->lb_pending        = 0;
+    memset(h->tlb, 0, sizeof(h->tlb));      /* v0.23: TLB 复位为空 */
+    h->tlb_next          = 0;
+    h->tlb_hits          = 0;
+    h->tlb_misses        = 0;
+    h->tlb_flushes       = 0;
     h->state             = EMU_HALTED;
 }
 

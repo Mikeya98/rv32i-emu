@@ -44,6 +44,7 @@ typedef struct {
 } sb_entry_t;
 
 #define LB_ENTRIES 4
+#define TLB_ENTRIES 32    /* 每 hart 的 TLB 项数 (v0.23) */
 
 /**
  * @brief 读缓冲里的一条未完成 load (v0.19)
@@ -75,6 +76,17 @@ typedef struct {
  *   - LR/SC 保留地址 (保留集是 per-hart 的)
  *   - mtimecmp (CLINT 里每个 hart 一个)
  */
+/* v0.23: TLB 项。缓存一次成功翻译的结果, 命中时不再走页表。 */
+typedef struct {
+    bool valid;
+    bool global;        /* PTE.G: 与 ASID 无关 */
+    u32  vpn;           /* 虚拟页号 (va >> 12) */
+    u32  asid;          /* 翻译时 satp.ASID */
+    u32  pte_addr;      /* 叶子 PTE 的物理地址 (A/D 更新用) */
+    u32  pte;           /* 叶子 PTE 的内容 (权限位从内存复制) */
+    u8   level;         /* 1 = 4MB 大页, 2 = 4KB 页 */
+} tlb_entry_t;
+
 typedef struct {
     regfile_t   rf;
     csr_t       csr;
@@ -108,6 +120,21 @@ typedef struct {
     /* v0.19: 读缓冲 + 记分牌。lb_pending 的 bit n = 寄存器 n 还在等值。 */
     lb_entry_t  lb[LB_ENTRIES];
     u32         lb_pending;
+
+    /*
+     * v0.23: Sv32 地址翻译缓存 (TLB)。
+     *
+     * 每项缓存一次成功的页表翻译。查表命中时不再读两级页表,
+     * 但仍按当前特权级/SUM/访问类型重新检查权限位 —— mstatus
+     * 改变不需要刷 TLB, 刷新只跟 VA/ASID 有关。
+     * sfence.vma 按 rs1/rs2 精确失效; 写 satp 不自动刷 (和规范一致,
+     * 软件要自己 sfence)。
+     */
+    tlb_entry_t tlb[TLB_ENTRIES];
+    u32         tlb_next;       /* 轮转替换指针 */
+    u64         tlb_hits;       /* 命中次数 (演示/统计用) */
+    u64         tlb_misses;     /* 未命中次数 */
+    u32         tlb_flushes;    /* sfence 失效的项数 */
 
     emu_state_t state;
 } hart_t;

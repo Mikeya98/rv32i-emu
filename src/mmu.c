@@ -13,6 +13,11 @@
 #include "mmu.h"
 #include "memory.h"
 #include <stdio.h>
+#include <string.h>
+
+/* satp.ASID (Sv32: bit 30:22, 9 位) */
+#define SATP_ASID_SHIFT  22
+#define SATP_ASID_MASK   0x1FFu
 
 /* =========================== 辅助 =========================== */
 
@@ -68,8 +73,8 @@ static bool pte_allows(emulator_t *emu, u32 pte, access_t acc)
     return false;
 }
 
-/** 自动置 A / D 位 (硬件更新) */
-static void pte_update_ad(emulator_t *emu, u32 pte_addr, u32 pte, access_t acc)
+/** 自动置 A / D 位 (硬件更新), 返回更新后的 PTE */
+static u32 pte_update_ad(emulator_t *emu, u32 pte_addr, u32 pte, access_t acc)
 {
     u32 new_pte = pte | PTE_A;
 
@@ -79,33 +84,123 @@ static void pte_update_ad(emulator_t *emu, u32 pte_addr, u32 pte, access_t acc)
     if (new_pte != pte) {
         memory_write32(&emu->mem, pte_addr, new_pte);
     }
+    return new_pte;
+}
+
+/* =========================== TLB (v0.23) =========================== */
+
+static u32 satp_asid(u32 satp)
+{
+    return (satp >> SATP_ASID_SHIFT) & SATP_ASID_MASK;
+}
+
+/** 用缓存项里的叶子 PTE 算物理地址 (大页/小页拼接方式不同) */
+static u32 tlb_entry_pa(const tlb_entry_t *e, u32 va)
+{
+    if (e->level == 1) {
+        return PTE_PA(e->pte & ~0x3FFu) | (va & 0x3FFFFFu);
+    }
+    return PTE_PA(e->pte) | (va & 0xFFFu);
+}
+
+/** 清空当前 hart 的 TLB (复位/自测用) */
+void mmu_tlb_flush_all(emulator_t *emu)
+{
+    hart_t *h = emu_hart(emu);
+
+    memset(h->tlb, 0, sizeof(h->tlb));
+    h->tlb_next = 0;
+}
+
+/**
+ * @brief  sfence.vma 的精确失效
+ *
+ * 规则 (RISC-V 规范):
+ *   rs1=x0, rs2=x0  全部失效, 包括 global 项;
+ *   其余组合        只失效非 global 项, 并按给出的 VA / ASID 过滤。
+ *
+ * 因此 global 映射只有"全刷"才会掉; 指定 VA 或 ASID 的 sfence
+ * 不会碰它 —— 这正是 global 位存在的意义。
+ */
+void mmu_sfence(emulator_t *emu, bool use_va, u32 va,
+                bool use_asid, u32 asid)
+{
+    hart_t *h = emu_hart(emu);
+    u32 i;
+    u32 flushed = 0;
+
+    if (!use_va && !use_asid) {
+        for (i = 0; i < TLB_ENTRIES; i++) {
+            if (h->tlb[i].valid) flushed++;
+        }
+        mmu_tlb_flush_all(emu);
+        h->tlb_flushes += flushed;
+        return;
+    }
+
+    for (i = 0; i < TLB_ENTRIES; i++) {
+        tlb_entry_t *e = &h->tlb[i];
+
+        if (!e->valid || e->global) continue;
+        if (use_va && e->vpn != (va >> 12)) continue;
+        if (use_asid && e->asid != asid) continue;
+
+        e->valid = false;
+        flushed++;
+    }
+    h->tlb_flushes += flushed;
+}
+
+/** 查找匹配的 TLB 项 (global 项不比对 ASID) */
+static tlb_entry_t *tlb_lookup(hart_t *h, u32 vpn, u32 asid)
+{
+    u32 i;
+
+    for (i = 0; i < TLB_ENTRIES; i++) {
+        tlb_entry_t *e = &h->tlb[i];
+
+        if (!e->valid || e->vpn != vpn) continue;
+        if (!e->global && e->asid != asid) continue;
+        return e;
+    }
+    return NULL;
+}
+
+/** 插入一项; 满了就按轮转指针覆盖 */
+static void tlb_insert(hart_t *h, u32 vpn, u32 asid, u32 pte_addr,
+                       u32 pte, u8 level)
+{
+    tlb_entry_t *e = &h->tlb[h->tlb_next % TLB_ENTRIES];
+
+    h->tlb_next = (h->tlb_next + 1u) % TLB_ENTRIES;
+
+    e->valid    = true;
+    e->global   = (pte & PTE_G) != 0;
+    e->vpn      = vpn;
+    e->asid     = asid;
+    e->pte_addr = pte_addr;
+    e->pte      = pte;
+    e->level    = level;
 }
 
 /* =========================== 翻译 =========================== */
 
-int mmu_translate(emulator_t *emu, u32 va, access_t acc, u32 *pa)
+/**
+ * @brief  走完整页表 (TLB 未命中时调用)
+ *
+ * 和 v0.4 的实现一样, 只是把叶子 PTE 的地址/内容/级别带回给调用者,
+ * 方便插进 TLB。
+ */
+static int walk_translate(emulator_t *emu, u32 va, access_t acc, u32 *pa,
+                          u32 *out_pte_addr, u32 *out_pte, u8 *out_level)
 {
     hart_t *h = emu_hart(emu);
     const csr_t *csr = &h->csr;
     u32 satp = csr->satp;
-    u32 vpn1, vpn0;
+    u32 vpn1 = (va >> 22) & 0x3FFu;
+    u32 vpn0 = (va >> 12) & 0x3FFu;
     u32 pte_addr, pte;
     u32 table;
-
-    /*
-     * M 态或 bare 模式: 虚拟地址就是物理地址。
-     *
-     * 真实硬件在 M 态还看 mstatus.MPRV 决定要不要翻译, 本模拟器
-     * 没有实现 S 态和 MPRV, 所以 M 态一律直通 —— 内核代码在 M 态
-     * 里操作页表, 用的必须是物理地址, 这一点和真机一致。
-     */
-    if (h->priv == PRIV_M || (satp & SATP_MODE_BIT) == 0) {
-        *pa = va;
-        return 0;
-    }
-
-    vpn1 = (va >> 22) & 0x3FFu;
-    vpn0 = (va >> 12) & 0x3FFu;
 
     /* 一级表: 根表物理地址 = satp.PPN << 12 */
     table = (satp & SATP_PPN_MASK) << 12;
@@ -130,8 +225,12 @@ int mmu_translate(emulator_t *emu, u32 va, access_t acc, u32 *pa)
         if (!pte_allows(emu, pte, acc)) {
             return fault_cause(acc);
         }
-        pte_update_ad(emu, pte_addr, pte, acc);
+        pte = pte_update_ad(emu, pte_addr, pte, acc);
         *pa = PTE_PA(pte & ~0x3FFu) | (va & 0x3FFFFFu);
+
+        *out_pte_addr = pte_addr;
+        *out_pte      = pte;
+        *out_level    = 1;
         return 0;
     }
 
@@ -152,8 +251,76 @@ int mmu_translate(emulator_t *emu, u32 va, access_t acc, u32 *pa)
         return fault_cause(acc);
     }
 
-    pte_update_ad(emu, pte_addr, pte, acc);
+    pte = pte_update_ad(emu, pte_addr, pte, acc);
     *pa = PTE_PA(pte) | (va & 0xFFFu);
+
+    *out_pte_addr = pte_addr;
+    *out_pte      = pte;
+    *out_level    = 2;
+    return 0;
+}
+
+int mmu_translate(emulator_t *emu, u32 va, access_t acc, u32 *pa)
+{
+    hart_t *h = emu_hart(emu);
+    const csr_t *csr = &h->csr;
+    u32 satp = csr->satp;
+    u32 asid;
+    tlb_entry_t *e;
+
+    /*
+     * M 态或 bare 模式: 虚拟地址就是物理地址。
+     *
+     * 真实硬件在 M 态还看 mstatus.MPRV 决定要不要翻译, 本模拟器
+     * 没有实现 MPRV, 所以 M 态一律直通 —— 内核代码在 M 态
+     * 里操作页表, 用的必须是物理地址, 这一点和真机一致。
+     * 这条路径不进 TLB: 直通翻译与 ASID 无关。
+     */
+    if (h->priv == PRIV_M || (satp & SATP_MODE_BIT) == 0) {
+        *pa = va;
+        return 0;
+    }
+
+    asid = satp_asid(satp);
+
+    /* ---------- 1. 先查 TLB ---------- */
+    e = tlb_lookup(h, va >> 12, asid);
+    if (e != NULL) {
+        h->tlb_hits++;
+
+        /*
+         * 命中也要重新检查权限: mstatus.SUM、特权级、访问类型都可能
+         * 在两次访问之间改变, 这些条件不进 TLB 键。
+         * 权限不过就按缺页处理, 不再走页表 —— 缓存里的 PTE 就是
+         * 这份地址映射的当前状态。
+         */
+        if (!pte_allows(emu, e->pte, acc)) {
+            return fault_cause(acc);
+        }
+
+        e->pte = pte_update_ad(emu, e->pte_addr, e->pte, acc);
+        *pa = tlb_entry_pa(e, va);
+        return 0;
+    }
+
+    /* ---------- 2. 未命中: 走页表 ---------- */
+    h->tlb_misses++;
+    {
+        u32 pte_addr = 0, pte = 0;
+        u8  level = 2;
+        int rc = walk_translate(emu, va, acc, pa, &pte_addr, &pte, &level);
+
+        if (rc != 0) {
+            return rc;
+        }
+
+        /*
+         * 只缓存成功的翻译。缺页不缓存: 软件补完 PTE 之后不需要
+         * sfence 就能继续 (这也让"改页表不刷 TLB"的负面效果
+         * 只出现在已命中的地址上, 符合真实硬件的行为边界)。
+         */
+        tlb_insert(h, va >> 12, asid, pte_addr, pte, level);
+    }
     return 0;
 }
 
@@ -244,6 +411,9 @@ static void setup_user_emu(emulator_t *emu)
     h->priv  = PRIV_U;
     build_test_tables(emu);
     h->csr.satp = SATP_MODE_BIT | (T_ROOT >> 12);
+    mmu_tlb_flush_all(emu);
+    h->tlb_hits = 0;
+    h->tlb_misses = 0;
 }
 
 void mmu_selftest(void)
@@ -315,9 +485,11 @@ void mmu_selftest(void)
         /* 把数据页的 U 位清掉, U 态就不该再能访问 */
         memory_read32(&emu.mem, T_L2B + 0 * 4u, &pte);
         memory_write32(&emu.mem, T_L2B + 0 * 4u, pte & ~PTE_U);
+        mmu_tlb_flush_all(&emu);        /* 改页表后必须 sfence 才生效 */
         MMU_CHECK(mmu_translate(&emu, VA_DATA, ACC_LOAD, &pa) == EXC_LOAD_PAGE_FAULT,
                   "PTE.U = 0 → U-mode load fault");
         memory_write32(&emu.mem, T_L2B + 0 * 4u, pte);
+        mmu_tlb_flush_all(&emu);
     }
 
     /* ---------- 6.5 S 态与 SUM (v0.5) ---------- */
@@ -343,10 +515,12 @@ void mmu_selftest(void)
             u32 pte;
             memory_read32(&emu.mem, T_L2 + 0x10 * 4u, &pte);
             memory_write32(&emu.mem, T_L2 + 0x10 * 4u, pte & ~PTE_U);
+            mmu_tlb_flush_all(&emu);
             h->csr.mstatus &= ~MSTATUS_SUM;
             MMU_CHECK(mmu_translate(&emu, VA_CODE, ACC_FETCH, &pa) == 0,
                       "S fetches S page without SUM");
             memory_write32(&emu.mem, T_L2 + 0x10 * 4u, pte);
+            mmu_tlb_flush_all(&emu);
         }
 
         h->priv = PRIV_U;          /* 后面的用例恢复 U 态前提 */
@@ -372,9 +546,91 @@ void mmu_selftest(void)
         u32 pte;
         memory_read32(&emu.mem, T_ROOT + 0x300 * 4u, &pte);
         memory_write32(&emu.mem, T_ROOT + 0x300 * 4u, pte | (1u << PTE_PPN_SHIFT));
+        mmu_tlb_flush_all(&emu);
         MMU_CHECK(mmu_translate(&emu, VA_BIG, ACC_LOAD, &pa) == EXC_LOAD_PAGE_FAULT,
                   "PPN[0] != 0 → fault");
         memory_write32(&emu.mem, T_ROOT + 0x300 * 4u, pte);
+        mmu_tlb_flush_all(&emu);
+    }
+
+    /* ---------- 9.5 TLB: 命中 / ASID / sfence (v0.23) ---------- */
+    printf("\n── TLB: hit / ASID / sfence.vma ──\n");
+    {
+        u64 hits0 = h->tlb_hits;
+        u64 miss0 = h->tlb_misses;
+
+        h->csr.satp = SATP_MODE_BIT | (T_ROOT >> 12);
+        mmu_tlb_flush_all(&emu);
+
+        MMU_CHECK(mmu_translate(&emu, VA_DATA, ACC_LOAD, &pa) == 0 &&
+                  h->tlb_misses == miss0 + 1,
+                  "first access: TLB miss, walks page table");
+        MMU_CHECK(mmu_translate(&emu, VA_DATA + 4, ACC_LOAD, &pa) == 0 &&
+                  h->tlb_hits == hits0 + 1,
+                  "same page again: TLB hit");
+        MMU_CHECK(pa == T_DATA + 4, "TLB hit returns the same PA");
+
+        /* 换 ASID、页表根不变: 同一个 VA 必须重新翻译 */
+        h->csr.satp = SATP_MODE_BIT | (1u << 22) | (T_ROOT >> 12);
+        MMU_CHECK(mmu_translate(&emu, VA_DATA, ACC_LOAD, &pa) == 0 &&
+                  h->tlb_misses == miss0 + 2,
+                  "different ASID: TLB miss");
+        h->csr.satp = SATP_MODE_BIT | (T_ROOT >> 12);
+        MMU_CHECK(mmu_translate(&emu, VA_DATA, ACC_LOAD, &pa) == 0 &&
+                  h->tlb_hits == hits0 + 2,
+                  "back to old ASID: old entry still there");
+
+        /* sfence 只刷指定 VA, 别的页仍命中 */
+        (void)mmu_translate(&emu, VA_DATA2, ACC_LOAD, &pa);   /* 插入第二个页 */
+        mmu_sfence(&emu, true, VA_DATA, false, 0);
+        MMU_CHECK(mmu_translate(&emu, VA_DATA, ACC_LOAD, &pa) == 0 &&
+                  h->tlb_misses == miss0 + 4,
+                  "sfence.vma VA: matching entry flushed");
+        MMU_CHECK(mmu_translate(&emu, VA_DATA2 + 8, ACC_LOAD, &pa) == 0 &&
+                  h->tlb_hits == hits0 + 3,
+                  "sfence.vma VA: other page still cached");
+
+        /* global 项: 换 ASID 仍命中, 指定 VA 的 sfence 不刷它 */
+        {
+            u32 pte;
+            memory_read32(&emu.mem, T_L2 + 0x10 * 4u, &pte);
+            memory_write32(&emu.mem, T_L2 + 0x10 * 4u, pte | PTE_G);
+            mmu_tlb_flush_all(&emu);
+
+            (void)mmu_translate(&emu, VA_CODE, ACC_FETCH, &pa);
+            h->csr.satp = SATP_MODE_BIT | (2u << 22) | (T_ROOT >> 12);
+            MMU_CHECK(mmu_translate(&emu, VA_CODE, ACC_FETCH, &pa) == 0 &&
+                      h->tlb_hits == hits0 + 4,
+                      "global entry hits under a different ASID");
+
+            mmu_sfence(&emu, true, VA_CODE, false, 0);
+            MMU_CHECK(mmu_translate(&emu, VA_CODE, ACC_FETCH, &pa) == 0 &&
+                      h->tlb_hits == hits0 + 5,
+                      "address-only sfence leaves global entry alone");
+
+            mmu_sfence(&emu, false, 0, false, 0);
+            MMU_CHECK(mmu_translate(&emu, VA_CODE, ACC_FETCH, &pa) == 0 &&
+                      h->tlb_misses == miss0 + 6,
+                      "sfence x0,x0 flushes global entries too");
+
+            memory_write32(&emu.mem, T_L2 + 0x10 * 4u, pte);
+            h->csr.satp = SATP_MODE_BIT | (T_ROOT >> 12);
+            mmu_tlb_flush_all(&emu);
+        }
+
+        /* 命中路径仍然检查权限: 先缓存只读页, 再写 → 必须 fault */
+        (void)mmu_translate(&emu, VA_RO, ACC_LOAD, &pa);
+        MMU_CHECK(mmu_translate(&emu, VA_RO, ACC_STORE, &pa) ==
+                  EXC_STORE_PAGE_FAULT,
+                  "TLB hit still enforces permissions");
+
+        /* 大页翻译经过 TLB 后 PA 拼接仍然正确 */
+        (void)mmu_translate(&emu, VA_BIG, ACC_LOAD, &pa);
+        MMU_CHECK(mmu_translate(&emu, VA_BIG + 0x124, ACC_LOAD, &pa) == 0 &&
+                  pa == 0x124u, "4MB superpage works through TLB");
+
+        h->tlb_hits = hits0;
+        h->tlb_misses = miss0;
     }
 
     /* ---------- 10. ecall 从 U 态 / mret 到 U 态 ---------- */

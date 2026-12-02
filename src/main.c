@@ -33,6 +33,7 @@ static void usage(const char *prog)
     printf("  --mem-model M    sc | weak (default sc)\n");
     printf("  --sb-lag N       store-buffer visibility lag (default 2)\n");
     printf("  --lb-lag N       load-buffer writeback lag (default 0 = off)\n");
+    printf("  --tlb-stats      print TLB hit/miss counts after the run\n");
     printf("  -h, --help       this message\n");
 }
 
@@ -47,6 +48,7 @@ int main(int argc, char *argv[])
     bool weak_mem = false;
     u32 sb_lag = 2;
     u32 lb_lag = 0;
+    bool tlb_stats = false;
     int i;
 
     for (i = 1; i < argc; i++) {
@@ -84,6 +86,8 @@ int main(int argc, char *argv[])
                 printf("lb-lag must be <= 32\n");
                 return 1;
             }
+        } else if (strcmp(argv[i], "--tlb-stats") == 0) {
+            tlb_stats = true;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
@@ -97,7 +101,7 @@ int main(int argc, char *argv[])
     }
 
     printf("┌──────────────────────────────────────┐\n");
-    printf("│  RV32I Emulator v0.21                │\n");
+    printf("│  RV32I Emulator v0.23                │\n");
     printf("│  RV32IMAFC + D + Zbb + Sv32 + S/U    │\n");
     printf("│  (Zbb subset: andn/orn/xnor/min/max, │\n");
     printf("│   clz/ctz/cpop/rol/ror/sext/rev8)    │\n");
@@ -156,6 +160,25 @@ int main(int argc, char *argv[])
         printf("\n[RUN]\n");
         steps = emu_run(&emu, max_steps);
         printf("[RUN] %llu instructions executed\n", (unsigned long long)steps);
+
+        if (tlb_stats) {
+            u32 hi;
+
+            for (hi = 0; hi < emu.nharts; hi++) {
+                hart_t *hh = &emu.harts[hi];
+                u64 total = hh->tlb_hits + hh->tlb_misses;
+
+                printf("[TLB] hart %u: hits=%llu misses=%llu flushes=%u "
+                       "(hit rate %.1f%%)\n",
+                       hi,
+                       (unsigned long long)hh->tlb_hits,
+                       (unsigned long long)hh->tlb_misses,
+                       hh->tlb_flushes,
+                       total ? (double)hh->tlb_hits * 100.0 / (double)total
+                             : 0.0);
+            }
+        }
+
         emu_dump_state(&emu);
     }
 

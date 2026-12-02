@@ -70,6 +70,22 @@ int  mmu_translate(emulator_t *emu, u32 va, access_t acc, u32 *pa);
 /** 读取一个 PTE (物理地址寻址, 越界返回 false) */
 bool mmu_read_pte(emulator_t *emu, u32 pte_addr, u32 *pte);
 
+/**
+ * @brief  sfence.vma 的精确失效 (v0.23)
+ *
+ * @param use_va    rs1 != x0: 只失效这个虚拟地址所在的页
+ * @param va        rs1 的值
+ * @param use_asid  rs2 != x0: 只失效这个 ASID 的项
+ * @param asid      rs2 的值
+ *
+ * 指定 VA 或 ASID 时只动非 global 项; 两个都给 x0 才是全刷。
+ */
+void mmu_sfence(emulator_t *emu, bool use_va, u32 va,
+                bool use_asid, u32 asid);
+
+/** 清空当前 hart 的 TLB (复位/自测用) */
+void mmu_tlb_flush_all(emulator_t *emu);
+
 /** Sv32 / 特权级 自测 */
 void mmu_selftest(void);
 
