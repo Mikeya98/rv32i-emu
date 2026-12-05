@@ -34,6 +34,8 @@ static void usage(const char *prog)
     printf("  --sb-lag N       store-buffer visibility lag (default 2)\n");
     printf("  --lb-lag N       load-buffer writeback lag (default 0 = off)\n");
     printf("  --tlb-stats      print TLB hit/miss counts after the run\n");
+    printf("  --cache          enable per-hart L1 cache + MESI snooping\n");
+    printf("  --cache-stats    enable the cache and print its statistics\n");
     printf("  -h, --help       this message\n");
 }
 
@@ -49,6 +51,8 @@ int main(int argc, char *argv[])
     u32 sb_lag = 2;
     u32 lb_lag = 0;
     bool tlb_stats = false;
+    bool cache_on = false;
+    bool cache_stats = false;
     int i;
 
     for (i = 1; i < argc; i++) {
@@ -88,6 +92,11 @@ int main(int argc, char *argv[])
             }
         } else if (strcmp(argv[i], "--tlb-stats") == 0) {
             tlb_stats = true;
+        } else if (strcmp(argv[i], "--cache") == 0) {
+            cache_on = true;
+        } else if (strcmp(argv[i], "--cache-stats") == 0) {
+            cache_on = true;
+            cache_stats = true;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
@@ -101,7 +110,7 @@ int main(int argc, char *argv[])
     }
 
     printf("┌──────────────────────────────────────┐\n");
-    printf("│  RV32I Emulator v0.23                │\n");
+    printf("│  RV32I Emulator v0.24                │\n");
     printf("│  RV32IMAFC + D + Zbb + Sv32 + S/U    │\n");
     printf("│  (Zbb subset: andn/orn/xnor/min/max, │\n");
     printf("│   clz/ctz/cpop/rol/ror/sext/rev8)    │\n");
@@ -110,6 +119,7 @@ int main(int argc, char *argv[])
     printf("│  + Sstc supervisor timer (STIP)      │\n");
     printf("│  + level devices / complete re-raise │\n");
     printf("│  + store/load buffers, weak memory   │\n");
+    printf("│  + MESI L1 caches / bus snooping     │\n");
     printf("└──────────────────────────────────────┘\n\n");
 
     emu_init(&emu, MEM_SIZE);
@@ -117,6 +127,12 @@ int main(int argc, char *argv[])
     emu.weak_mem = weak_mem;    /* v0.18: 必须在 harts 复位之后设置 */
     emu.sb_lag   = sb_lag;
     emu.lb_lag   = lb_lag;      /* v0.19 */
+    emu.cache_enabled = cache_on;   /* v0.24 */
+    if (weak_mem && cache_on) {
+        printf("[EMU] --cache is ignored in weak memory mode\n");
+        emu.cache_enabled = false;
+        cache_stats = false;
+    }
 
     if (selftest) {
         decode_selftest();
@@ -133,6 +149,7 @@ int main(int argc, char *argv[])
         pmp_selftest();
         fpu_selftest();
         membuf_selftest();
+        cache_selftest();
         emu_free(&emu);
         return 0;
     }
@@ -176,6 +193,31 @@ int main(int argc, char *argv[])
                        hh->tlb_flushes,
                        total ? (double)hh->tlb_hits * 100.0 / (double)total
                              : 0.0);
+            }
+        }
+
+        if (cache_stats) {
+            u32 hi;
+
+            for (hi = 0; hi < emu.nharts; hi++) {
+                hart_t *hh = &emu.harts[hi];
+                cache_t *cc = &hh->cache;
+                u64 total = cc->hits + cc->misses;
+
+                printf("[CACHE] hart %u: hits=%llu misses=%llu "
+                       "(hit rate %.1f%%) evict=%llu wb=%llu inv=%llu "
+                       "busRd=%llu busRdX=%llu upgr=%llu\n",
+                       hi,
+                       (unsigned long long)cc->hits,
+                       (unsigned long long)cc->misses,
+                       total ? (double)cc->hits * 100.0 / (double)total
+                             : 0.0,
+                       (unsigned long long)cc->evictions,
+                       (unsigned long long)cc->writebacks,
+                       (unsigned long long)cc->invalidations,
+                       (unsigned long long)cc->bus_rd,
+                       (unsigned long long)cc->bus_rdx,
+                       (unsigned long long)cc->bus_upgr);
             }
         }
 

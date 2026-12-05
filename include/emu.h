@@ -17,6 +17,7 @@
 #include "csr.h"
 #include "decode.h"
 #include "plic.h"
+#include "cache.h"
 
 #define ELF_ENTRY_MAX   256   /* 入口地址 (运行时设置) */
 #define MAX_HARTS       4     /* 最多模拟几个核 */
@@ -136,6 +137,9 @@ typedef struct {
     u64         tlb_misses;     /* 未命中次数 */
     u32         tlb_flushes;    /* sfence 失效的项数 */
 
+    /* v0.24: L1 数据/指令缓存 (统一缓存, 按物理地址索引) */
+    cache_t     cache;
+
     emu_state_t state;
 } hart_t;
 
@@ -175,6 +179,12 @@ typedef struct {
      * 两种延迟分开配置, 因为 store 和 load 走的是不同的队列。
      */
     u32         lb_lag;
+
+    /*
+     * v0.24: MESI 缓存开关。打开后, 访存和取指都经过每个 hart 的
+     * 私有 L1; 和弱内存模型互斥 (main 里会强制关掉一个)。
+     */
+    bool        cache_enabled;
 } emulator_t;
 
 /** 取当前 hart 的可写现场 */
@@ -254,5 +264,17 @@ void  hart_fence(emulator_t *emu, u32 pred, u32 succ);
 
 /* 写缓冲自测 */
 void  membuf_selftest(void);
+
+/* --- v0.24 MESI 缓存 --- */
+
+/* 清空一个 hart 的缓存 (复位/自测用) */
+void  cache_reset(cache_t *c);
+
+/* 经缓存读/写。调用方保证 pa 在 RAM 范围内、且不是 MMIO。 */
+bool  cache_load (emulator_t *emu, u32 pa, u64 *value, u32 size);
+bool  cache_store(emulator_t *emu, u32 pa, u64 value, u32 size);
+
+/* 缓存自测 */
+void  cache_selftest(void);
 
 #endif /* _RVEMU_EMU_H */

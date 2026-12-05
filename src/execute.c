@@ -145,6 +145,38 @@ static bool mem_read_size(emulator_t *emu, u32 pa, u64 *value, u32 size)
     }
 }
 
+/*
+ * v0.24: 原子指令的读/写也必须经过缓存。
+ *
+ * LR/SC/AMO 直接读内存会读到 M 行背后的旧值 —— 一致性协议的脏行
+ * 还没写回, 内存里不是最新的。这里和普通 load/store 走同一条路,
+ * 弱模型下 (缓存关闭) 仍旧直连内存。
+ */
+static bool data_read32(emulator_t *emu, u32 pa, u32 *val)
+{
+    if (emu->cache_enabled && !emu->weak_mem && pa + 4 <= emu->mem.size) {
+        u64 v;
+
+        if (!cache_load(emu, pa, &v, 4)) return false;
+        *val = (u32)v;
+        return true;
+    }
+    return memory_read32(&emu->mem, pa, val);
+}
+
+static bool data_write32(emulator_t *emu, u32 pa, u32 val)
+{
+    bool ok;
+
+    if (emu->cache_enabled && !emu->weak_mem && pa + 4 <= emu->mem.size) {
+        ok = cache_store(emu, pa, val, 4);
+    } else {
+        ok = memory_write32(&emu->mem, pa, val);
+    }
+    if (ok) bus_write(emu, pa);
+    return ok;
+}
+
 /* 把一项写进内存, 并让别的 hart 的 LR 保留失效 */
 static bool sb_commit(emulator_t *emu, sb_entry_t *e)
 {
@@ -334,6 +366,18 @@ bool hart_mem_store(emulator_t *emu, u32 pa, u64 value, u32 size)
     hart_t *h = emu_hart(emu);
     int i, slot = -1;
 
+    /*
+     * v0.24: 普通 RAM 且缓存打开 → 走 L1。MMIO (UART/CLINT/PLIC)
+     * 和越界地址不能缓存, 副作用必须直接落到设备上。
+     */
+    if (emu->cache_enabled && !emu->weak_mem &&
+        pa + size <= emu->mem.size) {
+        bool ok = cache_store(emu, pa, value, size);
+
+        if (ok) bus_write(emu, pa);     /* 别的 hart 的 LR 保留一起失效 */
+        return ok;
+    }
+
     /* SC 模型、MMIO、越界地址: 直接写 */
     if (!emu->weak_mem || pa + size > emu->mem.size) {
         bool ok = mem_write_size(emu, pa, value, size);
@@ -387,6 +431,12 @@ bool hart_mem_load(emulator_t *emu, u32 pa, u64 *value, u32 size)
                 return true;
             }
         }
+    }
+
+    /* v0.24: 普通 RAM 且缓存打开 → 走 L1 */
+    if (emu->cache_enabled && !emu->weak_mem &&
+        pa + size <= emu->mem.size) {
+        return cache_load(emu, pa, value, size);
     }
     return mem_read_size(emu, pa, value, size);
 }
@@ -1086,7 +1136,7 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
                 fault_cause = EXC_LOAD_ACCESS;
                 goto except;
             }
-            if (!memory_read32(&emu->mem, pa, &b32)) {
+            if (!data_read32(emu, pa, &b32)) {
                 fault_cause = EXC_LOAD_ACCESS;
                 goto except;
             }
@@ -1108,11 +1158,10 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
                 goto except;
             }
             if (h->reservation_valid && h->reservation_addr == pa) {
-                if (!memory_write32(&emu->mem, pa, rs2_val)) {
+                if (!data_write32(emu, pa, rs2_val)) {
                     fault_cause = EXC_STORE_ACCESS;
                     goto except;
                 }
-                bus_write(emu, pa);     /* 别的 hart 的保留也一起失效 */
                 reg_write(&h->rf, inst->rd, 0);
             } else {
                 reg_write(&h->rf, inst->rd, 1);
@@ -1132,7 +1181,7 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
             fault_cause = EXC_STORE_ACCESS;
             goto except;
         }
-        if (!memory_read32(&emu->mem, pa, &b32)) {
+        if (!data_read32(emu, pa, &b32)) {
             fault_cause = EXC_STORE_ACCESS;
             goto except;
         }
@@ -1155,12 +1204,11 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
             goto unknown;
         }
 
-        if (!memory_write32(&emu->mem, pa, newval)) {
+        if (!data_write32(emu, pa, newval)) {
             fault_cause = EXC_STORE_ACCESS;
             goto except;
         }
         reg_write(&h->rf, inst->rd, b32);
-        bus_write(emu, pa);
         break;
     }
 

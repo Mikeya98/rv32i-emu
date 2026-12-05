@@ -46,6 +46,7 @@ static void hart_reset(hart_t *h, u32 hartid)
     h->tlb_hits          = 0;
     h->tlb_misses        = 0;
     h->tlb_flushes       = 0;
+    cache_reset(&h->cache);                 /* v0.24: 缓存复位为空 */
     h->state             = EMU_HALTED;
 }
 
@@ -88,6 +89,7 @@ void emu_init(emulator_t *emu, u32 mem_size)
     emu->weak_mem  = false;
     emu->sb_lag    = 2;
     emu->lb_lag    = 0;         /* v0.19: 默认不模拟 load buffering */
+    emu->cache_enabled = false; /* v0.24: 默认关闭, --cache 打开 */
 
     emu_init_harts(emu, 1);
 }
@@ -251,6 +253,37 @@ u64 emu_run(emulator_t *emu, u64 max_steps)
     return steps;
 }
 
+/* =========================== 取指 =========================== */
+
+/*
+ * v0.24: 取指和访存共用同一个 L1。缓存关闭时直接读 RAM; 打开时走
+ * cache_load, 指令行也遵守 MESI —— 一个核写了代码, 别的核下次取指
+ * 会先被作废, 再从写回方/内存拿新内容 (自修改代码的一致性)。
+ */
+static bool fetch_read16(emulator_t *emu, u32 pa, u16 *val)
+{
+    if (emu->cache_enabled) {
+        u64 v;
+
+        if (!cache_load(emu, pa, &v, 2)) return false;
+        *val = (u16)v;
+        return true;
+    }
+    return memory_read16(&emu->mem, pa, val);
+}
+
+static bool fetch_read32(emulator_t *emu, u32 pa, u32 *val)
+{
+    if (emu->cache_enabled) {
+        u64 v;
+
+        if (!cache_load(emu, pa, &v, 4)) return false;
+        *val = (u32)v;
+        return true;
+    }
+    return memory_read32(&emu->mem, pa, val);
+}
+
 bool emu_step(emulator_t *emu, decoded_inst_t *inst_out)
 {
     hart_t *h = emu_hart(emu);
@@ -344,7 +377,7 @@ bool emu_step(emulator_t *emu, decoded_inst_t *inst_out)
          * 先读 16 位。低两位不是 11 就是压缩指令 (RV32C),
          * 否则后面还跟着半个字。
          */
-        if (!memory_read16(&emu->mem, fetch_pa, &lo)) {
+        if (!fetch_read16(emu, fetch_pa, &lo)) {
             hart_lb_drain(emu);  /* v0.19: trap 前写回在途 load */
             if (trap_raise(emu, EXC_INST_ACCESS, pc, pc)) {
                 h->csr.mcycle++;
@@ -376,12 +409,12 @@ bool emu_step(emulator_t *emu, decoded_inst_t *inst_out)
             if ((fetch_pa & 0xFFFu) <= 0xFFCu) {
                 fetch_ok = pmp_check(&h->csr, h->priv, fetch_pa + 2u, 2,
                                      ACC_FETCH) &&
-                           memory_read32(&emu->mem, fetch_pa, &raw);
+                           fetch_read32(emu, fetch_pa, &raw);
             } else {
                 u32 pa2 = 0;
                 if (mmu_translate(emu, pc + 2u, ACC_FETCH, &pa2) != 0 ||
                     !pmp_check(&h->csr, h->priv, pa2, 2, ACC_FETCH) ||
-                    !memory_read16(&emu->mem, pa2, &hi)) {
+                    !fetch_read16(emu, pa2, &hi)) {
                     fetch_ok = false;
                 } else {
                     raw = (u32)lo | ((u32)hi << 16);

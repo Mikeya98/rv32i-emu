@@ -17,7 +17,7 @@ DEPS     = $(OBJS:.o=.d)
 # 会按旧偏移读写 (改 regfile_t 时踩过, 表现为 f 寄存器全是 0)
 -include $(DEPS)
 
-.PHONY: all clean run test demo debug-demo trap-demo sv32-demo s-demo atomic-demo rvc-demo f-demo d-demo fs-demo multihart-demo ipi-demo plic-demo plic-s-demo stip-demo level-demo sb-demo mp-demo lb-demo pmp-demo tlb-demo
+.PHONY: all clean run test demo debug-demo trap-demo sv32-demo s-demo atomic-demo rvc-demo f-demo d-demo fs-demo multihart-demo ipi-demo plic-demo plic-s-demo stip-demo level-demo sb-demo mp-demo lb-demo pmp-demo tlb-demo cache-demo
 
 all: $(TARGET)
 
@@ -59,6 +59,12 @@ tlb-demo: $(TARGET)
 	@mkdir -p $(BUILDDIR)
 	python tests/gen_tlb_demo.py $(BUILDDIR)/tlb_demo.elf
 	$(TARGET) --tlb-stats $(BUILDDIR)/tlb_demo.elf
+
+# MESI 缓存一致性 demo: 双核共享变量, 写者作废读者的行
+cache-demo: $(TARGET)
+	@mkdir -p $(BUILDDIR)
+	python tests/gen_cache_demo.py $(BUILDDIR)/cache_demo.elf
+	$(TARGET) --harts 2 --cache --cache-stats $(BUILDDIR)/cache_demo.elf
 
 # S 态 + 异常委托 demo: U ecall → stvec → sret → U
 s-demo: $(TARGET)
