@@ -466,6 +466,31 @@ void cache_selftest(void)
         emu.cur = 1;
         CC_CHECK(hart_mem_load(&emu, W, &v, 4) && v == 0xDEADBEEF,
                  "weak+cache: fence publishes the store");
+
+        /*
+         * flush_all 会在当前 hart 执行时提交所有核的缓冲。缓存打开
+         * 之后提交目标按主人区分, 不能把别的核的 store 写进本核 L1。
+         */
+        {
+            const u32 WA = 0x002100;
+            const u32 WB = 0x002200;
+
+            emu.cur = 0;
+            hart_mem_store(&emu, WA, 0x11112222, 4);
+            emu.cur = 1;
+            hart_mem_store(&emu, WB, 0x33334444, 4);
+            emu.cur = 0;
+            hart_sb_flush_all(&emu);
+            CC_CHECK(h0->cache.line[line_index(WA)].state == CACHE_M,
+                     "flush_all: hart 0's buffer lands in hart 0's cache");
+            CC_CHECK(h1->cache.line[line_index(WB)].state == CACHE_M,
+                     "flush_all: hart 1's buffer lands in hart 1's cache");
+            CC_CHECK(hart_mem_load(&emu, WB, &v, 4) && v == 0x33334444,
+                     "flush_all: hart 0 sees hart 1's committed store");
+            emu.cur = 1;
+            CC_CHECK(hart_mem_load(&emu, WA, &v, 4) && v == 0x11112222,
+                     "flush_all: hart 1 sees hart 0's committed store");
+        }
         emu.weak_mem = false;
     }
 

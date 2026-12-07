@@ -185,16 +185,24 @@ static bool data_write32(emulator_t *emu, u32 pa, u32 val)
  * v0.25: 缓存打开时提交目标变成 L1 —— 写缓冲负责 "什么时候可见",
  * 缓存负责 "可见的是哪一层、别的核怎么拿到"。两者叠加后, 写入了
  * 缓存 M 行就算全局可见: 别的核的 BusRd 由监听把数据挖出来。
+ *
+ * owner 是这条写缓冲的主人。cache_store 按 emu->cur 找本核,
+ * 而 hart_sb_flush_all 会在别的 hart 正在执行时提交所有核的缓冲,
+ * 所以调用期间把 emu->cur 临时切到主人。
  */
-static bool sb_commit(emulator_t *emu, sb_entry_t *e)
+static bool sb_commit(emulator_t *emu, hart_t *owner, sb_entry_t *e)
 {
+    u32 saved = emu->cur;
     bool ok;
 
+    emu->cur = (u32)(owner - emu->harts);
     if (emu->cache_enabled && e->addr + e->size <= emu->mem.size) {
         ok = cache_store(emu, e->addr, e->value, e->size);
     } else {
         ok = mem_write_size(emu, e->addr, e->value, e->size);
     }
+    emu->cur = saved;
+
     e->valid = false;
     if (ok) bus_write(emu, e->addr);
     return ok;
@@ -206,7 +214,7 @@ void hart_sb_flush(emulator_t *emu)
     int i;
 
     for (i = 0; i < SB_ENTRIES; i++) {
-        if (h->sb[i].valid) sb_commit(emu, &h->sb[i]);
+        if (h->sb[i].valid) sb_commit(emu, h, &h->sb[i]);
     }
 }
 
@@ -218,7 +226,7 @@ void hart_sb_flush_all(emulator_t *emu)
     for (i = 0; i < emu->nharts; i++) {
         for (j = 0; j < SB_ENTRIES; j++) {
             if (emu->harts[i].sb[j].valid) {
-                sb_commit(emu, &emu->harts[i].sb[j]);
+                sb_commit(emu, &emu->harts[i], &emu->harts[i].sb[j]);
             }
         }
     }
@@ -234,7 +242,7 @@ void hart_sb_tick(emulator_t *emu)
     for (i = 0; i < SB_ENTRIES; i++) {
         if (!h->sb[i].valid) continue;
         if (h->sb[i].delay > 0) h->sb[i].delay--;
-        if (h->sb[i].delay == 0) sb_commit(emu, &h->sb[i]);
+        if (h->sb[i].delay == 0) sb_commit(emu, h, &h->sb[i]);
     }
 }
 
@@ -425,7 +433,7 @@ bool hart_mem_store(emulator_t *emu, u32 pa, u64 value, u32 size)
         for (i = 1; i < SB_ENTRIES; i++) {
             if (h->sb[i].delay < h->sb[slot].delay) slot = i;
         }
-        sb_commit(emu, &h->sb[slot]);
+        sb_commit(emu, h, &h->sb[slot]);
     }
 
     h->sb[slot].addr  = pa;
