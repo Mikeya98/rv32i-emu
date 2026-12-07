@@ -17,7 +17,7 @@ DEPS     = $(OBJS:.o=.d)
 # 会按旧偏移读写 (改 regfile_t 时踩过, 表现为 f 寄存器全是 0)
 -include $(DEPS)
 
-.PHONY: all clean run test demo debug-demo trap-demo sv32-demo s-demo atomic-demo rvc-demo f-demo d-demo fs-demo multihart-demo ipi-demo plic-demo plic-s-demo stip-demo level-demo sb-demo mp-demo lb-demo pmp-demo tlb-demo cache-demo
+.PHONY: all clean run test demo debug-demo trap-demo sv32-demo s-demo atomic-demo rvc-demo f-demo d-demo fs-demo multihart-demo ipi-demo plic-demo plic-s-demo stip-demo level-demo sb-demo mp-demo lb-demo pmp-demo tlb-demo cache-demo weak-cache-demo
 
 all: $(TARGET)
 
@@ -151,6 +151,15 @@ mp-demo: $(TARGET)
 	python tests/gen_litmus_demo.py mp-nofence $(BUILDDIR)/litmus_mp_nofence.elf
 	$(TARGET) --harts 2 --mem-model weak $(BUILDDIR)/litmus_mp.elf
 	$(TARGET) --harts 2 --mem-model weak $(BUILDDIR)/litmus_mp_nofence.elf
+
+# v0.25 litmus: 弱内存模型叠加在 MESI 缓存上
+#   SB 在写缓冲里还没提交 → 仍然 00; fence 提交进 L1 后 → 11
+weak-cache-demo: $(TARGET)
+	@mkdir -p $(BUILDDIR)
+	python tests/gen_litmus_demo.py sb $(BUILDDIR)/litmus_sb.elf
+	python tests/gen_litmus_demo.py sb-fence $(BUILDDIR)/litmus_sb_fence.elf
+	$(TARGET) --harts 2 --mem-model weak --cache-stats $(BUILDDIR)/litmus_sb.elf
+	$(TARGET) --harts 2 --mem-model weak --cache $(BUILDDIR)/litmus_sb_fence.elf
 
 # v0.19 litmus: load buffering
 #   SC → 00, 弱模型默认 (无 load 缓冲) → 00, --lb-lag 16 → 11

@@ -35,6 +35,7 @@ static void usage(const char *prog)
     printf("  --lb-lag N       load-buffer writeback lag (default 0 = off)\n");
     printf("  --tlb-stats      print TLB hit/miss counts after the run\n");
     printf("  --cache          enable per-hart L1 cache + MESI snooping\n");
+    printf("                   (v0.25: may be combined with --mem-model weak)\n");
     printf("  --cache-stats    enable the cache and print its statistics\n");
     printf("  -h, --help       this message\n");
 }
@@ -110,7 +111,7 @@ int main(int argc, char *argv[])
     }
 
     printf("┌──────────────────────────────────────┐\n");
-    printf("│  RV32I Emulator v0.24                │\n");
+    printf("│  RV32I Emulator v0.25                │\n");
     printf("│  RV32IMAFC + D + Zbb + Sv32 + S/U    │\n");
     printf("│  (Zbb subset: andn/orn/xnor/min/max, │\n");
     printf("│   clz/ctz/cpop/rol/ror/sext/rev8)    │\n");
@@ -120,6 +121,7 @@ int main(int argc, char *argv[])
     printf("│  + level devices / complete re-raise │\n");
     printf("│  + store/load buffers, weak memory   │\n");
     printf("│  + MESI L1 caches / bus snooping     │\n");
+    printf("│  + weak memory over coherent caches  │\n");
     printf("└──────────────────────────────────────┘\n\n");
 
     emu_init(&emu, MEM_SIZE);
@@ -127,12 +129,7 @@ int main(int argc, char *argv[])
     emu.weak_mem = weak_mem;    /* v0.18: 必须在 harts 复位之后设置 */
     emu.sb_lag   = sb_lag;
     emu.lb_lag   = lb_lag;      /* v0.19 */
-    emu.cache_enabled = cache_on;   /* v0.24 */
-    if (weak_mem && cache_on) {
-        printf("[EMU] --cache is ignored in weak memory mode\n");
-        emu.cache_enabled = false;
-        cache_stats = false;
-    }
+    emu.cache_enabled = cache_on;   /* v0.24; v0.25 起可与弱模型叠加 */
 
     if (selftest) {
         decode_selftest();

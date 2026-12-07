@@ -422,6 +422,53 @@ void cache_selftest(void)
     CC_CHECK(h1->cache.line[line_index(CONFLICT)].state == CACHE_I,
              "upgrade invalidated the sharer");
 
+    /* ---------- v0.25: 弱内存模型叠加在缓存上 ---------- */
+    printf("── weak memory over coherent caches (v0.25) ──\n");
+    cache_reset(&h0->cache);
+    cache_reset(&h1->cache);
+    {
+        const u32 W = 0x002000;     /* 与前面用到的行不同组 */
+
+        emu.weak_mem = true;
+        emu.sb_lag = 2;             /* 提交延迟 = 2 + (W>>2)%16 = 2 */
+        emu.cur = 0;
+        CC_CHECK(hart_mem_store(&emu, W, 0xCAFEBABE, 4),
+                 "weak+cache: store accepted into the buffer");
+        CC_CHECK(hart_mem_load(&emu, W, &v, 4) && v == 0xCAFEBABE,
+                 "weak+cache: own load forwards from the buffer");
+        emu.cur = 1;
+        CC_CHECK(hart_mem_load(&emu, W, &v, 4) && v == 0,
+                 "weak+cache: other hart still sees the old value");
+
+        /* 老化写缓冲: 提交时进入 h0 的 L1, 而不是直接写内存 */
+        emu.cur = 0;
+        for (i = 0; i < 3; i++) hart_sb_tick(&emu);
+        CC_CHECK(h0->cache.line[line_index(W)].state == CACHE_M,
+                 "weak+cache: commit installs the line in M");
+
+        emu.cur = 1;
+        CC_CHECK(hart_mem_load(&emu, W, &v, 4) && v == 0xCAFEBABE,
+                 "weak+cache: other hart fetches it via BusRd");
+        CC_CHECK(h0->cache.line[line_index(W)].state == CACHE_S,
+                 "weak+cache: owner downgraded to S");
+        CC_CHECK(h1->cache.line[line_index(W)].state == CACHE_S,
+                 "weak+cache: reader holds a shared copy");
+
+        /* fence 把写缓冲提交进缓存, 不影响缓存里的其他行 */
+        emu.cur = 0;
+        hart_mem_store(&emu, W, 0xDEADBEEF, 4);
+        emu.cur = 1;
+        hart_mem_load(&emu, W, &v, 4);
+        CC_CHECK(v == 0xCAFEBABE,
+                 "weak+cache: new store is not visible before fence");
+        emu.cur = 0;
+        hart_fence(&emu, FENCE_W, FENCE_W);
+        emu.cur = 1;
+        CC_CHECK(hart_mem_load(&emu, W, &v, 4) && v == 0xDEADBEEF,
+                 "weak+cache: fence publishes the store");
+        emu.weak_mem = false;
+    }
+
     /* ---------- 清空后完全失效 ---------- */
     cache_reset(&h0->cache);
     cache_reset(&h1->cache);

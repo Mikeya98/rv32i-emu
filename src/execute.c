@@ -100,6 +100,8 @@ static void bus_write(emulator_t *emu, u32 pa)
      - 只做整宽匹配转发 (同地址同宽度), 不同宽度的部分重叠不转发
      - fence / trap / 原子指令会把写缓冲强制刷掉
      - 只模拟 "写延迟 + 银行乱序", 没有 load 重排, 所以比 RVWMO 保守
+     - v0.25 起可以和 L1 缓存叠加: 提交目标变成 cache_store,
+       写入缓存 M 行即全局可见, 由 MESI 监听负责把新值传给别的核
    ==================================================================== */
 
 /* 不同地址的提交延迟不同: 0..15 条指令 (16 个银行) */
@@ -150,11 +152,11 @@ static bool mem_read_size(emulator_t *emu, u32 pa, u64 *value, u32 size)
  *
  * LR/SC/AMO 直接读内存会读到 M 行背后的旧值 —— 一致性协议的脏行
  * 还没写回, 内存里不是最新的。这里和普通 load/store 走同一条路,
- * 弱模型下 (缓存关闭) 仍旧直连内存。
+ * v0.25 起弱模型下同样经过缓存。
  */
 static bool data_read32(emulator_t *emu, u32 pa, u32 *val)
 {
-    if (emu->cache_enabled && !emu->weak_mem && pa + 4 <= emu->mem.size) {
+    if (emu->cache_enabled && pa + 4 <= emu->mem.size) {
         u64 v;
 
         if (!cache_load(emu, pa, &v, 4)) return false;
@@ -168,7 +170,7 @@ static bool data_write32(emulator_t *emu, u32 pa, u32 val)
 {
     bool ok;
 
-    if (emu->cache_enabled && !emu->weak_mem && pa + 4 <= emu->mem.size) {
+    if (emu->cache_enabled && pa + 4 <= emu->mem.size) {
         ok = cache_store(emu, pa, val, 4);
     } else {
         ok = memory_write32(&emu->mem, pa, val);
@@ -177,10 +179,22 @@ static bool data_write32(emulator_t *emu, u32 pa, u32 val)
     return ok;
 }
 
-/* 把一项写进内存, 并让别的 hart 的 LR 保留失效 */
+/*
+ * 把一项写进内存, 并让别的 hart 的 LR 保留失效
+ *
+ * v0.25: 缓存打开时提交目标变成 L1 —— 写缓冲负责 "什么时候可见",
+ * 缓存负责 "可见的是哪一层、别的核怎么拿到"。两者叠加后, 写入了
+ * 缓存 M 行就算全局可见: 别的核的 BusRd 由监听把数据挖出来。
+ */
 static bool sb_commit(emulator_t *emu, sb_entry_t *e)
 {
-    bool ok = mem_write_size(emu, e->addr, e->value, e->size);
+    bool ok;
+
+    if (emu->cache_enabled && e->addr + e->size <= emu->mem.size) {
+        ok = cache_store(emu, e->addr, e->value, e->size);
+    } else {
+        ok = mem_write_size(emu, e->addr, e->value, e->size);
+    }
     e->valid = false;
     if (ok) bus_write(emu, e->addr);
     return ok;
@@ -366,24 +380,28 @@ bool hart_mem_store(emulator_t *emu, u32 pa, u64 value, u32 size)
     hart_t *h = emu_hart(emu);
     int i, slot = -1;
 
-    /*
-     * v0.24: 普通 RAM 且缓存打开 → 走 L1。MMIO (UART/CLINT/PLIC)
-     * 和越界地址不能缓存, 副作用必须直接落到设备上。
-     */
-    if (emu->cache_enabled && !emu->weak_mem &&
-        pa + size <= emu->mem.size) {
-        bool ok = cache_store(emu, pa, value, size);
+    /* SC 模型、MMIO、越界地址: 直接写 */
+    if (!emu->weak_mem || pa + size > emu->mem.size) {
+        bool ok;
 
+        /*
+         * v0.24: 普通 RAM 且缓存打开 → 走 L1。MMIO (UART/CLINT/PLIC)
+         * 和越界地址不能缓存, 副作用必须直接落到设备上。
+         */
+        if (emu->cache_enabled && pa + size <= emu->mem.size) {
+            ok = cache_store(emu, pa, value, size);
+        } else {
+            ok = mem_write_size(emu, pa, value, size);
+        }
         if (ok) bus_write(emu, pa);     /* 别的 hart 的 LR 保留一起失效 */
         return ok;
     }
 
-    /* SC 模型、MMIO、越界地址: 直接写 */
-    if (!emu->weak_mem || pa + size > emu->mem.size) {
-        bool ok = mem_write_size(emu, pa, value, size);
-        if (ok) bus_write(emu, pa);
-        return ok;
-    }
+    /*
+     * v0.25: 弱模型 + 缓存时, store 仍然先进入写缓冲; 延迟到期后
+     * sb_commit 才把它提交进 L1。写缓冲管"何时可见", 缓存管"在哪里
+     * 可见", 两层各管各的。
+     */
 
     /* 已经有一项写同一地址同一宽度 → 覆盖, 重置延迟 */
     for (i = 0; i < SB_ENTRIES; i++) {
@@ -433,9 +451,8 @@ bool hart_mem_load(emulator_t *emu, u32 pa, u64 *value, u32 size)
         }
     }
 
-    /* v0.24: 普通 RAM 且缓存打开 → 走 L1 */
-    if (emu->cache_enabled && !emu->weak_mem &&
-        pa + size <= emu->mem.size) {
+    /* v0.24: 普通 RAM 且缓存打开 → 走 L1（v0.25: 弱模型同样适用） */
+    if (emu->cache_enabled && pa + size <= emu->mem.size) {
         return cache_load(emu, pa, value, size);
     }
     return mem_read_size(emu, pa, value, size);
