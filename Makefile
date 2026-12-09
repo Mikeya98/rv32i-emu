@@ -17,7 +17,7 @@ DEPS     = $(OBJS:.o=.d)
 # 会按旧偏移读写 (改 regfile_t 时踩过, 表现为 f 寄存器全是 0)
 -include $(DEPS)
 
-.PHONY: all clean run test demo debug-demo trap-demo sv32-demo s-demo atomic-demo rvc-demo f-demo d-demo fs-demo multihart-demo ipi-demo plic-demo plic-s-demo stip-demo level-demo sb-demo mp-demo lb-demo pmp-demo tlb-demo cache-demo weak-cache-demo
+.PHONY: all clean run test demo debug-demo trap-demo sv32-demo s-demo atomic-demo rvc-demo f-demo d-demo fs-demo multihart-demo ipi-demo plic-demo plic-s-demo stip-demo level-demo sb-demo mp-demo lb-demo pmp-demo tlb-demo cache-demo weak-cache-demo cbo-demo
 
 all: $(TARGET)
 
@@ -160,6 +160,13 @@ weak-cache-demo: $(TARGET)
 	python tests/gen_litmus_demo.py sb-fence $(BUILDDIR)/litmus_sb_fence.elf
 	$(TARGET) --harts 2 --mem-model weak --cache-stats $(BUILDDIR)/litmus_sb.elf
 	$(TARGET) --harts 2 --mem-model weak --cache $(BUILDDIR)/litmus_sb_fence.elf
+
+# v0.26 Zicbom: DMA 直接改内存, CPU 缓存里仍是旧值; cbo.inval 之后读到新值
+cbo-demo: $(TARGET)
+	@mkdir -p $(BUILDDIR)
+	python tests/gen_cbo_demo.py $(BUILDDIR)/cbo_demo.elf
+	$(TARGET) --cache $(BUILDDIR)/cbo_demo.elf
+	$(TARGET) --cache --cache-stats $(BUILDDIR)/cbo_demo.elf
 
 # v0.19 litmus: load buffering
 #   SC → 00, 弱模型默认 (无 load 缓冲) → 00, --lb-lag 16 → 11

@@ -64,6 +64,14 @@
 #define PLIC_DEV_DOORBELL    (PLIC_DEV_BASE + 0x00u)
 /* v0.17: 电平设备。写整个掩码, bit n = 1 拉高 IRQ n 的线, 0 撤掉。 */
 #define PLIC_DEV_LEVEL       (PLIC_DEV_BASE + 0x04u)
+/*
+ * v0.26: 虚拟 DMA 设备。
+ *   写 DMA_ADDR 选择目标物理地址, 再写 DMA_DATA 让设备把 32 位值
+ *   直接写进内存。关键点是它不经过 CPU 的 L1 —— 缓存里留下的旧行
+ *   就是"设备改了内存但 CPU 还看到旧值"的来源。
+ */
+#define PLIC_DEV_DMA_ADDR    (PLIC_DEV_BASE + 0x08u)
+#define PLIC_DEV_DMA_DATA    (PLIC_DEV_BASE + 0x0Cu)
 
 typedef struct {
     u32 priority[PLIC_MAX_IRQ];   /* priority[0] 保留, 写 0 表示关闭 */

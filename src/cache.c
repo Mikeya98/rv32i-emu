@@ -269,6 +269,62 @@ bool cache_store(emulator_t *emu, u32 pa, u64 value, u32 size)
     return true;
 }
 
+/* =========================== Zicbom 缓存块管理 (v0.26) =========================== */
+
+/*
+ * CBO 指令按 64 字节块工作, 一个块覆盖 4 个 L1 行。
+ * 这里只操作本核的 L1:
+ *
+ *   inval  丢弃副本, 脏数据不写回 —— 设备 DMA 改了内存之后,
+ *          必须靠它把旧行扔掉才能读到新值
+ *   clean  脏行写回内存, 保留副本 (E, 因为它独占才可能是 M)
+ *   flush  先写回再丢弃, 给"我不会再读它"的场景
+ *   zero   按普通 store 写 0, 走一致性协议, 别人持有副本时
+ *          会正常作废
+ */
+void cache_cbo(emulator_t *emu, u32 pa, u32 op)
+{
+    cache_t *c = &emu_hart(emu)->cache;
+    u32 base = pa & ~(u32)(CBO_BLOCK_SIZE - 1);
+    u32 off;
+
+    if (op == CBO_ZERO) {
+        for (off = 0; off < CBO_BLOCK_SIZE; off += 4) {
+            if (emu->cache_enabled) {
+                cache_store(emu, base + off, 0, 4);
+            } else {
+                memory_write32(&emu->mem, base + off, 0);
+            }
+        }
+        c->cbo_zero++;
+        return;
+    }
+
+    for (off = 0; off < CBO_BLOCK_SIZE; off += CACHE_LINE_SIZE) {
+        cache_line_t *l = cache_probe(c, base + off);
+
+        if (!l) continue;
+
+        /*
+         * inval 是"丢弃", 不能把脏行写回 —— 这正是它和 flush 的区别。
+         * 设备刚改过内存, 缓存里那个脏副本本来就是要扔掉的旧世界。
+         */
+        if (l->state == CACHE_M && op != CBO_INVAL) {
+            if (!mem_line_write(emu, base + off, l->data)) continue;
+            c->writebacks++;
+        }
+
+        if (op == CBO_CLEAN) {
+            l->state = (l->state == CACHE_M) ? CACHE_E : l->state;
+            c->cbo_clean++;
+        } else {
+            l->state = CACHE_I;
+            if (op == CBO_FLUSH) c->cbo_flush++;
+            else                  c->cbo_inval++;
+        }
+    }
+}
+
 /* =========================== 自测 =========================== */
 
 /*
@@ -492,6 +548,71 @@ void cache_selftest(void)
                      "flush_all: hart 1 sees hart 0's committed store");
         }
         emu.weak_mem = false;
+    }
+
+    /* ---------- v0.26: Zicbom 缓存块管理 ---------- */
+    printf("── Zicbom: cache block management (v0.26) ──\n");
+    cache_reset(&h0->cache);
+    cache_reset(&h1->cache);
+    emu.weak_mem = false;
+    {
+        const u32 B = 0x003000;         /* 64 字节对齐 */
+        u32 mem_val = 0;
+
+        emu.cur = 0;
+        cache_store(&emu, B, 0x11112222, 4);
+        CC_CHECK(h0->cache.line[line_index(B)].state == CACHE_M,
+                 "cbo: dirty line before clean");
+        cache_cbo(&emu, B, CBO_CLEAN);
+        CC_CHECK(h0->cache.line[line_index(B)].state == CACHE_E,
+                 "cbo.clean: dirty line becomes clean (E)");
+        memory_read32(&emu.mem, B, &mem_val);
+        CC_CHECK(mem_val == 0x11112222, "cbo.clean: value reached memory");
+        CC_CHECK(h0->cache.cbo_clean == 1, "cbo.clean counter");
+
+        /* 再弄脏, 然后 inval: 脏数据必须被丢弃, 不能写回 */
+        cache_store(&emu, B, 0x33334444, 4);
+        CC_CHECK(h0->cache.line[line_index(B)].state == CACHE_M,
+                 "cbo: line dirty again");
+        cache_cbo(&emu, B, CBO_INVAL);
+        CC_CHECK(h0->cache.line[line_index(B)].state == CACHE_I,
+                 "cbo.inval: line dropped");
+        memory_read32(&emu.mem, B, &mem_val);
+        CC_CHECK(mem_val == 0x11112222,
+                 "cbo.inval: dirty data was NOT written back");
+        CC_CHECK(cache_load(&emu, B, &v, 4) && v == 0x11112222,
+                 "cbo.inval: reload sees the device/DMA value");
+
+        /* flush: 写回 + 作废 */
+        cache_store(&emu, B + 8, 0x55556666, 4);
+        cache_cbo(&emu, B, CBO_FLUSH);
+        CC_CHECK(h0->cache.line[line_index(B)].state == CACHE_I,
+                 "cbo.flush: line invalidated");
+        memory_read32(&emu.mem, B + 8, &mem_val);
+        CC_CHECK(mem_val == 0x55556666, "cbo.flush: dirty data written back");
+        CC_CHECK(h0->cache.cbo_flush == 1, "cbo.flush counter");
+
+        /* zero: 整块 64 字节写 0 */
+        cache_cbo(&emu, B, CBO_ZERO);
+        CC_CHECK(cache_load(&emu, B, &v, 4) && v == 0,
+                 "cbo.zero: first word is zero");
+        CC_CHECK(cache_load(&emu, B + 60, &v, 4) && v == 0,
+                 "cbo.zero: last word of the block is zero");
+        CC_CHECK(h0->cache.cbo_zero == 1, "cbo.zero counter");
+
+        /* 一个块里的 4 行都要处理, 不能只碰头一行 */
+        cache_reset(&h0->cache);
+        cache_store(&emu, B, 0x11111111, 4);
+        cache_store(&emu, B + 48, 0x22222222, 4);
+        CC_CHECK(h0->cache.line[line_index(B)].state == CACHE_M &&
+                 h0->cache.line[line_index(B + 48)].state == CACHE_M,
+                 "cbo: two dirty lines in the same 64B block");
+        cache_cbo(&emu, B, CBO_INVAL);
+        CC_CHECK(h0->cache.line[line_index(B)].state == CACHE_I &&
+                 h0->cache.line[line_index(B + 48)].state == CACHE_I,
+                 "cbo.inval covers all four 16B lines of the block");
+        CC_CHECK(h0->cache.cbo_inval == 2,
+                 "cbo.inval counter counts lines, not instructions");
     }
 
     /* ---------- 清空后完全失效 ---------- */

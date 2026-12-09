@@ -226,6 +226,15 @@ class Assembler:
                 out += struct.pack("<I", 0x0110000F)
                 addr += 4
 
+            # v0.26: Zicbom 缓存块管理, 操作数是一个地址寄存器
+            elif mn in ("cbo.inval", "cbo.clean", "cbo.flush", "cbo.zero"):
+                rs1, = args
+                f12 = {"cbo.inval": 0, "cbo.clean": 1,
+                       "cbo.flush": 2, "cbo.zero": 4}[mn]
+                out += struct.pack("<I",
+                                   (f12 << 20) | (reg(rs1) << 15) | 0x0F)
+                addr += 4
+
             elif mn == "mret":
                 out += struct.pack("<I", 0x30200073)
                 addr += 4

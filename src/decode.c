@@ -675,6 +675,21 @@ void decode_disasm(decoded_inst_t *inst, char *buf, u32 buf_size)
         break;
 
     case OP_FENCE:
+        /* v0.26: cbo.* 和 fence 共用 0x0F, 用 rs1/rd 区分 */
+        if (inst->funct3 == 0u && inst->rd == 0u && inst->rs1 != 0u) {
+            const char *name;
+            u32 f12 = (inst->raw >> 20) & 0xFFFu;
+
+            switch (f12) {
+            case 0x000: name = "cbo.inval"; break;
+            case 0x001: name = "cbo.clean"; break;
+            case 0x002: name = "cbo.flush"; break;
+            case 0x004: name = "cbo.zero";  break;
+            default:    name = "cbo.?";     break;
+            }
+            snprintf(buf, buf_size, "%s %s", name, rn(inst->rs1));
+            break;
+        }
         if (inst->funct3 == 1u) {
             snprintf(buf, buf_size, "fence.i");
         } else {

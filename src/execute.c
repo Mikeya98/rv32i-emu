@@ -986,6 +986,23 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
         }
 
         /*
+         * v0.26: 虚拟 DMA 设备。先写目标地址, 再写数据触发传输。
+         * 设备直接改内存, 不经过任何 hart 的 L1 —— 这正是 CPU
+         * 缓存里留下旧值的来源, demo 用 cbo.inval 把它扔掉。
+         */
+        if (inst->funct3 == F3_SW && pa == PLIC_DEV_DMA_ADDR) {
+            emu->dma_addr = rs2_val;
+            break;
+        }
+        if (inst->funct3 == F3_SW && pa == PLIC_DEV_DMA_DATA) {
+            if (!memory_write32(&emu->mem, emu->dma_addr, rs2_val)) {
+                fault_cause = EXC_STORE_ACCESS;
+                goto except;
+            }
+            break;
+        }
+
+        /*
          * v0.13 CLINT msip: 写 1 = 给目标核发软件中断, 写 0 = 撤销。
          * 目标核可以是自己, 也可以是别的核 —— 这就是 IPI 的底层机制。
          * 同时更新目标核的 mip.MSIP, 软件紧接着读 mip 能看到一致的值。
@@ -1558,8 +1575,59 @@ bool execute(emulator_t *emu, decoded_inst_t *inst)
          *
          * fence.i (funct3=1) 是指令流刷新, 这个模拟器没有指令缓存,
          * 保持原来"全刷"的行为。
+         *
+         * v0.26: Zicbom 的 cbo.* 和 fence 共用 0x0F 这个 major opcode,
+         * 靠 rs1/rd 区分: fence 的两个地址字段保留为 0, cbo 的 rs1
+         * 是块地址。funct12 选操作。
          */
         u32 enc = inst->imm & 0xFFFu;
+        u32 funct12 = (inst->raw >> 20) & 0xFFFu;
+
+        if (inst->funct3 == 0u && inst->rd == 0u && inst->rs1 != 0u) {
+            u32 op;
+            u32 cbo_pa;
+            int xrc2;
+
+            switch (funct12) {
+            case 0x000: op = CBO_INVAL; break;
+            case 0x001: op = CBO_CLEAN; break;
+            case 0x002: op = CBO_FLUSH; break;
+            case 0x004: op = CBO_ZERO;  break;
+            default:
+                fault_cause = EXC_ILLEGAL_INST;
+                goto except;
+            }
+
+            /* 块地址必须按 64 字节对齐, 否则是非法指令 */
+            if (rs1_val & (CBO_BLOCK_SIZE - 1u)) {
+                fault_cause = EXC_ILLEGAL_INST;
+                goto except;
+            }
+
+            /*
+             * CBO 的 rs1 是虚拟地址, 和 load/store 一样要翻译、过 PMP。
+             * zero 会写内存, 其余三个按读权限检查 (它们不修改内存)。
+             */
+            xrc2 = mmu_translate(emu, rs1_val,
+                                 (op == CBO_ZERO) ? ACC_STORE : ACC_LOAD,
+                                 &cbo_pa);
+            if (xrc2 != 0) {
+                fault_cause = xrc2;
+                goto except;
+            }
+            if (!pmp_check(&h->csr, h->priv, cbo_pa, 1,
+                           (op == CBO_ZERO) ? ACC_STORE : ACC_LOAD)) {
+                fault_cause = (op == CBO_ZERO) ? EXC_STORE_ACCESS
+                                               : EXC_LOAD_ACCESS;
+                goto except;
+            }
+
+            /* 先在途的读写提交, CBO 才能看到刚写下去的数据 */
+            hart_sb_flush(emu);
+            hart_lb_drain(emu);
+            cache_cbo(emu, cbo_pa, op);
+            break;
+        }
 
         if (inst->funct3 == 1u) {
             hart_sb_flush(emu);

@@ -111,7 +111,7 @@ int main(int argc, char *argv[])
     }
 
     printf("┌──────────────────────────────────────┐\n");
-    printf("│  RV32I Emulator v0.25                │\n");
+    printf("│  RV32I Emulator v0.26                │\n");
     printf("│  RV32IMAFC + D + Zbb + Sv32 + S/U    │\n");
     printf("│  (Zbb subset: andn/orn/xnor/min/max, │\n");
     printf("│   clz/ctz/cpop/rol/ror/sext/rev8)    │\n");
@@ -122,6 +122,7 @@ int main(int argc, char *argv[])
     printf("│  + store/load buffers, weak memory   │\n");
     printf("│  + MESI L1 caches / bus snooping     │\n");
     printf("│  + weak memory over coherent caches  │\n");
+    printf("│  + Zicbom cache-block ops / DMA demo │\n");
     printf("└──────────────────────────────────────┘\n\n");
 
     emu_init(&emu, MEM_SIZE);
@@ -203,7 +204,8 @@ int main(int argc, char *argv[])
 
                 printf("[CACHE] hart %u: hits=%llu misses=%llu "
                        "(hit rate %.1f%%) evict=%llu wb=%llu inv=%llu "
-                       "busRd=%llu busRdX=%llu upgr=%llu\n",
+                       "busRd=%llu busRdX=%llu upgr=%llu "
+                       "cbo=%llu/%llu/%llu/%llu\n",
                        hi,
                        (unsigned long long)cc->hits,
                        (unsigned long long)cc->misses,
@@ -214,7 +216,11 @@ int main(int argc, char *argv[])
                        (unsigned long long)cc->invalidations,
                        (unsigned long long)cc->bus_rd,
                        (unsigned long long)cc->bus_rdx,
-                       (unsigned long long)cc->bus_upgr);
+                       (unsigned long long)cc->bus_upgr,
+                       (unsigned long long)cc->cbo_inval,
+                       (unsigned long long)cc->cbo_clean,
+                       (unsigned long long)cc->cbo_flush,
+                       (unsigned long long)cc->cbo_zero);
             }
         }
 

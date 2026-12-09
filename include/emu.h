@@ -182,9 +182,13 @@ typedef struct {
 
     /*
      * v0.24: MESI 缓存开关。打开后, 访存和取指都经过每个 hart 的
-     * 私有 L1; 和弱内存模型互斥 (main 里会强制关掉一个)。
+     * 私有 L1。v0.25 起可以和弱内存模型叠加 (store 先进写缓冲,
+     * 提交时再进缓存)。
      */
     bool        cache_enabled;
+
+    /* v0.26: 虚拟 DMA 设备当前的目标地址 (写 DMA_DATA 时用) */
+    u32         dma_addr;
 } emulator_t;
 
 /** 取当前 hart 的可写现场 */
@@ -273,6 +277,8 @@ void  cache_reset(cache_t *c);
 /* 经缓存读/写。调用方保证 pa 在 RAM 范围内、且不是 MMIO。 */
 bool  cache_load (emulator_t *emu, u32 pa, u64 *value, u32 size);
 bool  cache_store(emulator_t *emu, u32 pa, u64 value, u32 size);
+/* v0.26: Zicbom 缓存块管理, op 取 CBO_INVAL/CLEAN/FLUSH/ZERO */
+void  cache_cbo  (emulator_t *emu, u32 pa, u32 op);
 
 /* 缓存自测 */
 void  cache_selftest(void);

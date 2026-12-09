@@ -43,7 +43,8 @@
 - **TLB + ASID + sfence.vma（v0.23）** — 每个 hart 32 项翻译缓存，键是 `(VA 页号, ASID)`；命中时跳过两级页表，但仍按当前特权级、`mstatus.SUM` 和访问类型重新检查权限，`A/D` 位照常更新。`PTE.G` 的项不比对 ASID，换地址空间后仍然命中。`sfence.vma` 支持 `rs1`（按 VA）/`rs2`（按 ASID）精确失效：两个都给 `x0` 才全刷（包括 global 项），指定操作数时只动非 global 项。写 `satp` 不自动刷 TLB，和规范一致——软件改完页表要自己 `sfence`，`tlb-demo` 里专门演示了不刷会读到旧映射。`--tlb-stats` 在程序结束后打印每个 hart 的命中/未命中/失效计数
 - **MESI 缓存与总线监听（v0.24）** — 每个 hart 一个直映射 L1（16 字节行 × 64 组，1KB），按物理地址索引，取指和数据共用。写回、写分配：load miss 发 BusRd，别人的 M 副本先写回并降到 S，没人有则装入 E；store miss 发 BusRdX，所有副本作废后读-改-写装入 M；store 命中 S 发 BusUpgr 升级；替换脏行时整行写回。MMIO/CLINT/PLIC 不进缓存。`--cache` 打开，`--cache-stats` 打印每核命中/未命中/替换/写回/作废/总线事务计数。`cache-demo` 是双核生产-消费：读方先缓存旧值，写方 store 把它的行作废，读方重新取到新值，输出 `5`
 - **弱内存叠加在缓存上（v0.25）** — `--mem-model weak` 和 `--cache` 可以同时打开。store 仍然先进入写缓冲，`sb_lag` 到期后由 `sb_commit` 提交进本核 L1；写进缓存 M 行即全局可见，别的核发 BusRd 时由监听把数据从 M 副本挖出来。写缓冲负责"什么时候可见"，缓存负责"在哪一层可见"，两层各管各的。`weak-cache-demo` 验证 store buffering：写缓冲还没提交时仍然是 `00`，加一条 `fence` 把它推进 L1 后变成 `11`；缓存统计也照常输出
-- **自测** — 解码 64 项 + RV32C 展开/执行 33 项 + 执行 80 项 + 多 hart/IPI 34 项 + PLIC 119 项 + trap 20 项 + S 态/委托 30 项 + S 定时器 31 项 + Sv32/TLB 45 项 + PMP 23 项 + RV32F/D/FMA 67 项 + 写缓冲/读缓冲 41 项 + MESI 缓存 47 项，共 625 项，`make test` 全过
+- **Zicbom 缓存块管理 + DMA 演示（v0.26）** — `cbo.inval / cbo.clean / cbo.flush / cbo.zero` 作用在 64 字节 cache block 上（一个块覆盖 4 个 16 字节 L1 行），和 fence 共用 0x0F 主操作码，靠 rs1/rd 区分。虚拟 DMA 设备（0x10000008 选地址、0x1000000C 写数据）直接改内存、不经过 CPU 缓存；`cbo-demo` 先让 CPU 缓存旧值，DMA 改内存后仍读到旧值（`S`），`cbo.inval` 丢弃该行后读到新值（`K`），输出 `SK`。`--cache-stats` 额外打印四类 CBO 处理过的行数
+- **自测** — 解码 64 项 + RV32C 展开/执行 33 项 + 执行 80 项 + 多 hart/IPI 34 项 + PLIC 119 项 + trap 20 项 + S 态/委托 30 项 + S 定时器 31 项 + Sv32/TLB 45 项 + PMP 23 项 + RV32F/D/FMA 67 项 + 写缓冲/读缓冲 41 项 + MESI 缓存 64 项，共 642 项，`make test` 全过
 
 ## 快速开始
 
@@ -327,6 +328,7 @@ L123
 | TLB + ASID + sfence.vma (按 VA/ASID 精确失效) | ✅ |
 | MESI 缓存 + 总线监听 (写回/写分配/作废) | ✅ |
 | 弱内存模型叠加在一致性缓存上 (写缓冲 + L1) | ✅ |
+| Zicbom 缓存块管理 (cbo.inval/clean/flush/zero) + DMA | ✅ |
 
 ## License
 
